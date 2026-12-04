@@ -24,6 +24,8 @@ import { DEFAULT_NOTE_EXPORT_CONFIG } from '@/services/constants';
 import { removeBookNoteOverlays } from '../../utils/annotatorUtil';
 import { parseNoteMarkdown } from '../../utils/noteMarkdown';
 import { useSaveBooknoteNoteText } from '../../hooks/useSaveBooknoteNoteText';
+import { useNoteImageSrcs } from '../../hooks/useNoteImageSrcs';
+import { isNoteImageLocalOnly } from '@/services/noteImages';
 import { useInlineTextEditor } from '../../hooks/useInlineTextEditor';
 import TextButton from '@/components/TextButton';
 import TextEditor from '@/components/TextEditor';
@@ -103,7 +105,14 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
   // parseNoteMarkdown is heavy when called on every list scroll re-render
   // across hundreds of items. Cache by note text — note edits change
   // item.note and bust the cache automatically.
-  const noteHtml = useMemo(() => (note ? parseNoteMarkdown(note) : ''), [note]);
+  const imageSrcs = useNoteImageSrcs(item.attachments);
+  const noteHtml = useMemo(
+    () => (note || item.attachments?.length ? parseNoteMarkdown(note, imageSrcs) : ''),
+    [note, item.attachments, imageSrcs],
+  );
+  // A note with images but no text still has content to show.
+  const hasNoteContent = !!note || (item.attachments?.length ?? 0) > 0;
+  const hasLocalOnlyImages = (item.attachments ?? []).some(isNoteImageLocalOnly);
 
   // iOS WebKit applies :hover at touchstart, so every scroll touch would expand
   // the card under the finger (#6568). There a long press reveals the actions
@@ -286,15 +295,20 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
             } as React.CSSProperties
           }
         >
-          {item.note && (
-            <div
-              className='content prose prose-sm font-size-sm'
-              dir='auto'
-              dangerouslySetInnerHTML={{ __html: noteHtml }}
-            ></div>
+          {hasNoteContent && (
+            <>
+              <div
+                className='content prose prose-sm font-size-sm [&_img]:max-w-full'
+                dir='auto'
+                dangerouslySetInnerHTML={{ __html: noteHtml }}
+              ></div>
+              {hasLocalOnlyImages && (
+                <div className='text-base-content/50 text-xs'>{_('Local only')}</div>
+              )}
+            </>
           )}
           <div className='flex items-start'>
-            {item.note && (
+            {hasNoteContent && (
               <div
                 className='me-2 mt-2.5 min-h-full self-stretch rounded-xl bg-gray-300'
                 style={{

@@ -11,6 +11,7 @@ import {
   HighlightColor,
   HighlightStyle,
   NoteExportFormat,
+  NoteImageAttachment,
 } from '@/types/book';
 import { FoliateView, NOTE_PREFIX } from '@/types/view';
 import { NativeTouchEventType } from '@/types/system';
@@ -53,6 +54,7 @@ import { useTextSelector } from '../../hooks/useTextSelector';
 import { useXRayAutoUpdate } from '../../hooks/useXRayAutoUpdate';
 import { useXRayNames } from '../../hooks/useXRayNames';
 import { useSaveBooknoteNoteText } from '../../hooks/useSaveBooknoteNoteText';
+import { deleteNoteImage } from '@/services/noteImages';
 import { placeToolbar, Point, Position, Rect, TextSelection } from '@/utils/sel';
 import {
   getPopupPosition,
@@ -2171,9 +2173,23 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets; gridInsets?:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [noteEditorTarget]);
 
-  const handleSaveNote = async (note: string) => {
+  const handleSaveNote = async (note: string, attachments?: NoteImageAttachment[]) => {
     if (!noteEditorTarget) return;
-    if (!(await saveBooknoteNoteText(noteEditorTarget.annotationId, note))) return;
+    const previousAttachments =
+      config.booknotes?.find((annotation) => annotation.id === noteEditorTarget.annotationId)
+        ?.attachments ?? [];
+    if (!(await saveBooknoteNoteText(noteEditorTarget.annotationId, note, attachments))) return;
+    // Files of images removed in this edit are orphaned: drop them once no
+    // live note references them. The save itself must not fail on this.
+    if (attachments !== undefined && appService) {
+      const kept = new Set(attachments.map((attachment) => attachment.contentId));
+      const updatedBooknotes = getConfig(bookKey)?.booknotes ?? [];
+      for (const removed of previousAttachments.filter(
+        (attachment) => !kept.has(attachment.contentId),
+      )) {
+        void deleteNoteImage(appService, removed, updatedBooknotes);
+      }
+    }
     // The placeholder carries a note now — a real annotation, not a leftover.
     pendingNotePlaceholdersRef.current = [];
     setNoteEditorTarget(null);
@@ -3126,6 +3142,9 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets; gridInsets?:
   const editedNoteText =
     config.booknotes?.find((annotation) => annotation.id === noteEditorTarget?.annotationId)
       ?.note || '';
+  const editedNoteAttachments = config.booknotes?.find(
+    (annotation) => annotation.id === noteEditorTarget?.annotationId,
+  )?.attachments;
 
   return (
     <div ref={containerRef} role='toolbar' tabIndex={-1}>
@@ -3196,6 +3215,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets; gridInsets?:
       {noteEditorInSheet && (
         <NoteEditorSheet
           value={editedNoteText}
+          attachments={editedNoteAttachments}
           onSave={handleSaveNote}
           onCancel={handleCancelNote}
         />
@@ -3219,7 +3239,12 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets; gridInsets?:
             onEditNote={handleEditNote}
             noteEditor={
               noteEditorInPopup
-                ? { value: editedNoteText, onSave: handleSaveNote, onCancel: handleCancelNote }
+                ? {
+                    value: editedNoteText,
+                    attachments: editedNoteAttachments,
+                    onSave: handleSaveNote,
+                    onCancel: handleCancelNote,
+                  }
                 : null
             }
             position={annotPopupPosition}

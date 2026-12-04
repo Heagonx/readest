@@ -1,5 +1,5 @@
 import type { InkStroke } from '@/services/handwriting/model';
-import type { CrossPointAnchor } from '@/types/book';
+import type { CrossPointAnchor, NoteImageAttachment } from '@/types/book';
 export interface DBBook {
   user_id: string;
   book_hash: string;
@@ -63,6 +63,12 @@ export interface DBBookNote {
   global?: boolean;
   /** Handwriting strokes of an `ink` note; null for every other type. */
   ink?: InkStroke[] | null;
+  /**
+   * Images attached to the note (M1: local only — the cloud sync transform
+   * in utils/transform.ts does not map this yet, so it is dropped on
+   * push/pull until M3 adds the server column; see PLAN.md §5 risk 1).
+   */
+  attachments?: NoteImageAttachment[] | null;
   /** Where a CrossPoint reader anchors the highlight; null until one is known. */
   crosspoint?: CrossPointAnchor | null;
 
