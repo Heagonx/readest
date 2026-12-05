@@ -1,3 +1,4 @@
+import { strToU8, zipSync } from 'fflate';
 import { computeTextureContentId } from '@/services/imageService';
 import { NoteImageAttachment } from '@/types/book';
 import { BookNote } from '@/types/book';
@@ -63,9 +64,16 @@ export async function importNoteImage(
   } else {
     source = file;
   }
-  const filename = getFilename(source.name || (typeof file === 'string' ? file : 'image'));
   const bytes = new Uint8Array(await source.arrayBuffer());
   const mimeType = getImageMimeType(bytes) || source.type;
+  // Pasted screenshots may arrive with no name or no extension; give the
+  // stored file one so exports render in other tools (Obsidian).
+  const rawFilename = getFilename(source.name || (typeof file === 'string' ? file : 'image'));
+  const extension = mimeType?.split('/')[1]?.replace('jpeg', 'jpg');
+  const filename =
+    rawFilename && rawFilename.includes('.')
+      ? rawFilename
+      : `${rawFilename || 'image'}${extension ? `.${extension}` : ''}`;
   if (!mimeType || !mimeType.startsWith('image/')) {
     throw new Error(`Not an image file: ${filename}`);
   }
@@ -150,4 +158,98 @@ export async function resolveNoteImageSrc(
     console.warn('Failed to resolve note image', attachment.contentId, error);
   }
   return attachment.remoteUrl ?? null;
+}
+
+const NOTE_IMAGE_REF_PATTERN = /!\[[^\]]*\]\(\s*attachment:([^)\s]+)\s*\)/g;
+
+/**
+ * The editor shows only the thumbnail strip, never the raw
+ * `![](attachment:<id>)` reference: strip reference-only lines (and any
+ * inline references) from the text the user edits. Storage is unchanged —
+ * `appendNoteImageRefs` puts the references back on save.
+ */
+export const stripNoteImageRefs = (text: string): string => {
+  if (!text.includes('attachment:')) return text;
+  return text
+    .split('\n')
+    .filter((line) => !/^\s*(!\[[^\]]*\]\(\s*attachment:[^)\s]+\s*\)\s*)+$/.test(line))
+    .join('\n')
+    .replace(NOTE_IMAGE_REF_PATTERN, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trimEnd();
+};
+
+/**
+ * Rebuild the stored note text from the visible text plus one reference
+ * line per surviving attachment, appended at the end. Existing references
+ * are stripped first, so saving an edited note never duplicates them.
+ * With no attachments the text passes through untouched.
+ */
+export const appendNoteImageRefs = (
+  text: string,
+  attachments: readonly NoteImageAttachment[],
+): string => {
+  if (attachments.length === 0) return text;
+  const visible = stripNoteImageRefs(text);
+  const refs = attachments.map((attachment) => `![](attachment:${attachment.id})`).join('\n');
+  return visible ? `${visible}\n${refs}` : refs;
+};
+
+/** Export file name: content-id prefix keeps same-named images distinct. */
+const noteImageExportFilename = (attachment: NoteImageAttachment): string =>
+  `${attachment.contentId.slice(0, 8)}-${attachment.filename.replace(/[\\/]/g, '_')}`;
+
+/**
+ * Prepare a Markdown export that carries its note images (for Obsidian):
+ * references become relative `attachments/<file>` links and the image
+ * files are zipped alongside the markdown. Returns `zip: null` with the
+ * markdown untouched when nothing is referenced, so plain exports keep
+ * the single-file path. A reference whose attachment or file is missing
+ * degrades to a `[图片]` placeholder instead of a broken link.
+ */
+export async function buildMarkdownExportWithImages(
+  store: Pick<NoteImageStore, 'openFile'>,
+  markdown: string,
+  attachments: readonly NoteImageAttachment[],
+  markdownFilename: string,
+): Promise<{ markdown: string; zip: Uint8Array | null }> {
+  const byId = new Map(attachments.map((attachment) => [attachment.id, attachment]));
+  const referenced = new Map<string, NoteImageAttachment>();
+  for (const match of markdown.matchAll(NOTE_IMAGE_REF_PATTERN)) {
+    const attachment = byId.get(match[1]!);
+    if (attachment) referenced.set(attachment.id, attachment);
+  }
+  if (referenced.size === 0 && !markdown.includes('attachment:')) {
+    return { markdown, zip: null };
+  }
+
+  const files = new Map<string, Uint8Array>();
+  const exportedIds = new Set<string>();
+  for (const attachment of referenced.values()) {
+    const exportName = noteImageExportFilename(attachment);
+    if (files.has(exportName)) {
+      exportedIds.add(attachment.id);
+      continue;
+    }
+    try {
+      const file = await store.openFile(noteImageRelativePath(attachment), 'Images');
+      files.set(exportName, new Uint8Array(await file.arrayBuffer()));
+      exportedIds.add(attachment.id);
+    } catch {
+      // Missing file: the reference degrades to a placeholder below.
+    }
+  }
+
+  const replaced = markdown.replace(NOTE_IMAGE_REF_PATTERN, (_match, id: string) => {
+    const attachment = byId.get(id);
+    if (!attachment || !exportedIds.has(id)) return '[图片]';
+    return `![](attachments/${noteImageExportFilename(attachment)})`;
+  });
+  if (files.size === 0) return { markdown: replaced, zip: null };
+
+  const entries: Record<string, Uint8Array> = { [markdownFilename]: strToU8(replaced) };
+  for (const [exportName, bytes] of files) {
+    entries[`attachments/${exportName}`] = bytes;
+  }
+  return { markdown: replaced, zip: zipSync(entries) };
 }

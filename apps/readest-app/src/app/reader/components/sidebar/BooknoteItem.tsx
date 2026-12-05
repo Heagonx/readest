@@ -25,7 +25,11 @@ import { removeBookNoteOverlays } from '../../utils/annotatorUtil';
 import { parseNoteMarkdown } from '../../utils/noteMarkdown';
 import { useSaveBooknoteNoteText } from '../../hooks/useSaveBooknoteNoteText';
 import { useNoteImageSrcs } from '../../hooks/useNoteImageSrcs';
-import { isNoteImageLocalOnly } from '@/services/noteImages';
+import {
+  appendNoteImageRefs,
+  isNoteImageLocalOnly,
+  stripNoteImageRefs,
+} from '@/services/noteImages';
 import { useInlineTextEditor } from '../../hooks/useInlineTextEditor';
 import TextButton from '@/components/TextButton';
 import TextEditor from '@/components/TextEditor';
@@ -87,8 +91,13 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
   const { editorRef, draftText, setDraftText, inlineEditMode, startEdit, cancelEdit, save } =
     useInlineTextEditor((draftText) => {
       if (isBookmark) return saveBookmarkText(draftText);
-      else return saveBooknoteNoteText(item.id, draftText);
+      // The inline editor hides attachment references like the popup
+      // editor; put them back (attachments themselves are untouched here).
+      return saveBooknoteNoteText(item.id, appendNoteImageRefs(draftText, item.attachments ?? []));
     });
+  // Baseline for blur auto-save: the text as the inline editor opened.
+  const inlineBaselineRef = useRef('');
+  const inlineContainerRef = useRef<HTMLDivElement>(null);
   const separatorWidth = useResponsiveSize(3);
   const size18 = useResponsiveSize(18);
 
@@ -194,13 +203,32 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
     });
   };
 
-  const editBookmark = () => startEdit(text || '');
+  const editBookmark = () => {
+    inlineBaselineRef.current = text || '';
+    startEdit(text || '');
+  };
 
-  const editNoteInline = () => startEdit(item.note || '');
+  const editNoteInline = () => {
+    inlineBaselineRef.current = stripNoteImageRefs(item.note || '');
+    startEdit(inlineBaselineRef.current);
+  };
+
+  // Clicking elsewhere auto-saves a changed draft; focus moving inside the
+  // editor (Save / Cancel) must not, so Cancel still discards and Save
+  // never double-fires. An empty draft over an empty baseline saves
+  // nothing (and an emptied bookmark never saves, matching its Save).
+  const handleInlineBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
+    if (event.relatedTarget && inlineContainerRef.current?.contains(event.relatedTarget)) return;
+    if (draftText === inlineBaselineRef.current) return;
+    if (!draftText.trim() && !inlineBaselineRef.current.trim()) return;
+    if (isBookmark && !draftText) return;
+    void save();
+  };
 
   if (inlineEditMode) {
     return (
       <div
+        ref={inlineContainerRef}
         data-testid='booknote-note-editor'
         className={clsx(
           'border-base-300 content group relative my-2 cursor-pointer rounded-lg p-2',
@@ -223,6 +251,7 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
             placeholder={isBookmark ? undefined : _('Add Note')}
             spellCheck={false}
             autoFocus
+            onBlur={handleInlineBlur}
           />
           <div
             className='flex shrink-0 justify-end gap-3'

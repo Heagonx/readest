@@ -1,11 +1,15 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
+import { unzipSync } from 'fflate';
 import {
   NOTE_IMAGE_MAX_COUNT,
+  appendNoteImageRefs,
+  buildMarkdownExportWithImages,
   deleteNoteImage,
   importNoteImage,
   noteImageRelativePath,
   resolveNoteImageSrc,
+  stripNoteImageRefs,
   type NoteImageStore,
 } from '@/services/noteImages';
 import { partialMD5 } from '@/utils/md5';
@@ -40,7 +44,11 @@ const makeStore = (): MockStore => {
     }),
     deleteDir: vi.fn().mockResolvedValue(undefined),
     exists: vi.fn().mockImplementation(async (path: string) => files.has(path)),
-    openFile: vi.fn().mockImplementation(async (path: string) => pngFile(path.split('/').pop())),
+    openFile: vi.fn().mockImplementation(async (path: string) => {
+      const bytes = files.get(path);
+      if (!bytes) throw new Error(`missing ${path}`);
+      return new File([bytes], path.split('/').pop()!, { type: 'image/png' });
+    }),
     resolveFilePath: vi.fn().mockImplementation(async (path: string) => `/root/Images/${path}`),
     getImageURL: vi.fn().mockImplementation(async (path: string) => `asset://${path}`),
   };
@@ -181,5 +189,97 @@ describe('resolveNoteImageSrc', () => {
     const store = makeStore();
 
     await expect(resolveNoteImageSrc(store, attachment)).resolves.toBeNull();
+  });
+});
+
+describe('stripNoteImageRefs / appendNoteImageRefs', () => {
+  const attachment = (id: string) => ({
+    id,
+    contentId: `content-${id}`,
+    filename: 'photo.png',
+    mimeType: 'image/png',
+    byteSize: 10,
+    createdAt: 1000,
+  });
+
+  it('hides attachment reference lines from the visible text', () => {
+    expect(stripNoteImageRefs('hello\n![](attachment:img-1)\nworld')).toBe('hello\nworld');
+    expect(stripNoteImageRefs('![](attachment:img-1)')).toBe('');
+    expect(stripNoteImageRefs('hello\n![](attachment:img-1)')).toBe('hello');
+    expect(stripNoteImageRefs('plain note')).toBe('plain note');
+  });
+
+  it('re-appends surviving references once, at the end', () => {
+    const attachments = [attachment('img-1'), attachment('img-2')];
+    expect(appendNoteImageRefs('hello', attachments)).toBe(
+      'hello\n![](attachment:img-1)\n![](attachment:img-2)',
+    );
+    // Already-referenced text must not duplicate the references.
+    expect(appendNoteImageRefs('hello\n![](attachment:img-1)', attachments)).toBe(
+      'hello\n![](attachment:img-1)\n![](attachment:img-2)',
+    );
+    expect(appendNoteImageRefs('', attachments)).toBe(
+      '![](attachment:img-1)\n![](attachment:img-2)',
+    );
+    expect(appendNoteImageRefs('plain note', [])).toBe('plain note');
+  });
+});
+
+describe('buildMarkdownExportWithImages', () => {
+  const attachment = (id: string, contentId: string) => ({
+    id,
+    contentId,
+    filename: 'photo.png',
+    mimeType: 'image/png',
+    byteSize: 10,
+    createdAt: 1000,
+  });
+
+  it('zips the markdown with uniquely named attachment files and relative links', async () => {
+    const store = makeStore();
+    const first = attachment('img-1', 'aaaaaaaabbbb');
+    const second = attachment('img-2', 'ccccccccdddd');
+    store.files.set(noteImageRelativePath(first), pngBytes().buffer as ArrayBuffer);
+    store.files.set(noteImageRelativePath(second), pngBytes().buffer as ArrayBuffer);
+    const markdown =
+      'note one\n![](attachment:img-1)\nnote two\n![](attachment:img-2)\n![](attachment:gone)';
+
+    const result = await buildMarkdownExportWithImages(store, markdown, [first, second], 'Book.md');
+
+    expect(result.markdown).toBe(
+      'note one\n![](attachments/aaaaaaaa-photo.png)\n' +
+        'note two\n![](attachments/cccccccc-photo.png)\n[图片]',
+    );
+    expect(result.zip).not.toBeNull();
+    const entries = unzipSync(result.zip!);
+    expect(Object.keys(entries).sort()).toEqual([
+      'Book.md',
+      'attachments/aaaaaaaa-photo.png',
+      'attachments/cccccccc-photo.png',
+    ]);
+    expect(new TextDecoder().decode(entries['Book.md'])).toBe(result.markdown);
+    expect(entries['attachments/aaaaaaaa-photo.png']).toEqual(pngBytes());
+  });
+
+  it('returns no zip and untouched markdown when no image is referenced', async () => {
+    const store = makeStore();
+
+    const result = await buildMarkdownExportWithImages(store, 'plain note', [], 'Book.md');
+
+    expect(result).toEqual({ markdown: 'plain note', zip: null });
+  });
+
+  it('falls back to a placeholder when the image file is missing', async () => {
+    const store = makeStore();
+    const missing = attachment('img-1', 'aaaaaaaabbbb');
+
+    const result = await buildMarkdownExportWithImages(
+      store,
+      'note\n![](attachment:img-1)',
+      [missing],
+      'Book.md',
+    );
+
+    expect(result).toEqual({ markdown: 'note\n[图片]', zip: null });
   });
 });

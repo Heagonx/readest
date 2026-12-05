@@ -10,7 +10,13 @@ import TextButton from '@/components/TextButton';
 import TextEditor from '@/components/TextEditor';
 import type { TextEditorRef } from '@/components/TextEditor';
 import { NoteImageAttachment } from '@/types/book';
-import { NOTE_IMAGE_MAX_COUNT, importNoteImage, isNoteImageLocalOnly } from '@/services/noteImages';
+import {
+  NOTE_IMAGE_MAX_COUNT,
+  appendNoteImageRefs,
+  importNoteImage,
+  isNoteImageLocalOnly,
+  stripNoteImageRefs,
+} from '@/services/noteImages';
 import { useNoteImageSrcs } from '../../hooks/useNoteImageSrcs';
 
 interface AnnotationNoteEditorProps {
@@ -30,10 +36,11 @@ interface AnnotationNoteEditorProps {
  * both surfaces are drivable by the same tests; only one is ever presented at
  * a time.
  *
- * Images are Markdown references (`![](attachment:<id>)`) plus a thumbnail
- * strip below the field — the field itself stays a plain textarea, so there
- * is no rich-text editing. Images are stored on this device only until M3
- * wires cloud sync; the strip says so.
+ * Images are Markdown references (`![](attachment:<id>)`) in the stored
+ * note, but the field never shows them: the draft text is stripped of
+ * references and only the thumbnail strip below the field represents the
+ * images. Save re-appends one reference line per surviving attachment.
+ * Images are stored on this device only; the strip says so.
  */
 const AnnotationNoteEditor: React.FC<AnnotationNoteEditorProps> = ({
   value,
@@ -47,46 +54,49 @@ const AnnotationNoteEditor: React.FC<AnnotationNoteEditorProps> = ({
   const _ = useTranslation();
   const { appService } = useEnv();
   const { selectFiles } = useFileSelector(appService, _);
-  const [draftText, setDraftText] = useState(value);
+  const [draftText, setDraftText] = useState(() => stripNoteImageRefs(value));
   const [draftAttachments, setDraftAttachments] = useState<NoteImageAttachment[]>(attachments);
   const [attachmentsTouched, setAttachmentsTouched] = useState(false);
   const editorRef = useRef<TextEditorRef>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  // Baseline for blur auto-save: what was last stored (initially the note
+  // as opened). Auto-save only fires when the draft differs from it.
+  const baselineRef = useRef({
+    text: stripNoteImageRefs(value),
+    attachmentIds: attachments.map((attachment) => attachment.id).join(','),
+  });
   const imageSrcs = useNoteImageSrcs(draftAttachments);
 
   const save = () => {
+    baselineRef.current = {
+      text: draftText,
+      attachmentIds: draftAttachments.map((attachment) => attachment.id).join(','),
+    };
     // Keep the no-image call shape (`onSave(text)`) so existing callers and
-    // tests are unaffected; only pass attachments when they were touched.
-    // An attachment only survives when the text still references it — deleting
-    // its `![](attachment:<id>)` line deletes the image with it.
-    if (attachmentsTouched) {
-      onSave(
-        draftText,
-        draftAttachments.filter((attachment) => draftText.includes(`attachment:${attachment.id}`)),
-      );
+    // tests are unaffected. With images (existing or touched), the stored
+    // text gets its reference lines back and the attachments ride along.
+    if (attachmentsTouched || draftAttachments.length > 0) {
+      onSave(appendNoteImageRefs(draftText, draftAttachments), draftAttachments);
     } else onSave(draftText);
   };
 
-  const insertAtCursor = (text: string) => {
-    const element = editorRef.current?.getElement();
-    const start = element?.selectionStart ?? draftText.length;
-    const end = element?.selectionEnd ?? draftText.length;
-    const before = draftText.slice(0, start);
-    const after = draftText.slice(end);
-    const prefix = before && !before.endsWith('\n') ? '\n' : '';
-    const suffix = after && !after.startsWith('\n') ? '\n' : '';
-    setDraftText(`${before}${prefix}${text}${suffix}${after}`);
-    const caret = before.length + prefix.length + text.length;
-    requestAnimationFrame(() => {
-      const el = editorRef.current?.getElement();
-      if (el) {
-        el.focus();
-        el.setSelectionRange(caret, caret);
-      }
-    });
+  // Clicking elsewhere auto-saves a changed draft; focus moving inside the
+  // editor (Save / Cancel / Add Image / thumbnail remove) must not, so
+  // Cancel still discards and Save never double-fires. An empty draft over
+  // an empty baseline saves nothing.
+  const handleBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
+    if (event.relatedTarget && containerRef.current?.contains(event.relatedTarget)) return;
+    const baseline = baselineRef.current;
+    const changed =
+      draftText !== baseline.text ||
+      draftAttachments.map((attachment) => attachment.id).join(',') !== baseline.attachmentIds;
+    if (!changed) return;
+    if (!draftText.trim() && draftAttachments.length === 0 && !baseline.text.trim()) return;
+    save();
   };
 
-  const handleInsertImage = async () => {
-    if (!appService) return;
+  const addImageFiles = async (files: (File | string)[]) => {
+    if (!appService || files.length === 0) return;
     if (draftAttachments.length >= NOTE_IMAGE_MAX_COUNT) {
       eventDispatcher.dispatch('toast', {
         type: 'error',
@@ -94,8 +104,6 @@ const AnnotationNoteEditor: React.FC<AnnotationNoteEditorProps> = ({
       });
       return;
     }
-    const { files, error } = await selectFiles({ type: 'images', multiple: true });
-    if (error || files.length === 0) return;
     const remaining = NOTE_IMAGE_MAX_COUNT - draftAttachments.length;
     if (files.length > remaining) {
       eventDispatcher.dispatch('toast', {
@@ -104,9 +112,9 @@ const AnnotationNoteEditor: React.FC<AnnotationNoteEditorProps> = ({
       });
     }
     const imported: NoteImageAttachment[] = [];
-    for (const selected of files.slice(0, remaining)) {
+    for (const file of files.slice(0, remaining)) {
       try {
-        imported.push(await importNoteImage(appService, selected.file ?? selected.path!));
+        imported.push(await importNoteImage(appService, file));
       } catch {
         eventDispatcher.dispatch('toast', {
           type: 'error',
@@ -115,16 +123,30 @@ const AnnotationNoteEditor: React.FC<AnnotationNoteEditorProps> = ({
       }
     }
     if (imported.length === 0) return;
-    insertAtCursor(imported.map((attachment) => `![](attachment:${attachment.id})`).join('\n'));
     setDraftAttachments([...draftAttachments, ...imported]);
     setAttachmentsTouched(true);
   };
 
+  const handleInsertImage = async () => {
+    if (!appService) return;
+    const { files, error } = await selectFiles({ type: 'images', multiple: true });
+    if (error || files.length === 0) return;
+    await addImageFiles(files.map((selected) => selected.file ?? selected.path!));
+  };
+
+  // Ctrl+V with an image on the clipboard adds it like the picker does;
+  // plain-text paste keeps the textarea's default behavior.
+  const handlePaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData.files).filter((file) =>
+      file.type.startsWith('image/'),
+    );
+    if (files.length === 0) return;
+    event.preventDefault();
+    void addImageFiles(files);
+  };
+
   const handleRemoveAttachment = (id: string) => {
     setDraftAttachments(draftAttachments.filter((attachment) => attachment.id !== id));
-    setDraftText(
-      draftText.replace(new RegExp(`!\\[[^\\]]*\\]\\(attachment:${id}\\)\\n?`, 'g'), ''),
-    );
     setAttachmentsTouched(true);
   };
 
@@ -133,7 +155,12 @@ const AnnotationNoteEditor: React.FC<AnnotationNoteEditorProps> = ({
     // `font-size-sm` inside the editor is relative to. The sidebar's row has it
     // from `li.content`; without it here the popup and sheet fell back to the
     // root 16px and rendered a size smaller than the sidebar's editor.
-    <div data-testid='booknote-note-editor' className={clsx('content', className)} style={style}>
+    <div
+      ref={containerRef}
+      data-testid='booknote-note-editor'
+      className={clsx('content', className)}
+      style={style}
+    >
       {/* The host sizes this editor (a fixed popup card, or 60% of the screen
           in the sheet), so the text area takes the slack and the action row
           stays pinned to the bottom edge instead of floating under a
@@ -145,6 +172,8 @@ const AnnotationNoteEditor: React.FC<AnnotationNoteEditorProps> = ({
           onChange={setDraftText}
           onSave={save}
           onEscape={onCancel}
+          onPaste={handlePaste}
+          onBlur={handleBlur}
           className={clsx(
             'min-h-0 flex-1 overflow-y-auto placeholder-shown:[direction:inherit]',
             isVertical && 'writing-vertical-rl',
