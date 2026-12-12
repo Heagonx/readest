@@ -252,4 +252,48 @@ describe('AnnotationNoteEditor', () => {
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith('![](attachment:img-1)', [attachment]);
   });
+
+  it('auto-saves when pressing outside after picking an image, without refocusing the text', async () => {
+    const attachment = {
+      id: 'img-1',
+      contentId: 'content-1',
+      filename: 'blue sample.png',
+      mimeType: 'image/png',
+      byteSize: 1234,
+      createdAt: 2000,
+    };
+    mockSelectFiles.mockResolvedValue({
+      files: [{ file: new File(['x'], 'blue sample.png', { type: 'image/png' }) }],
+    });
+    mockImportNoteImage.mockClear();
+    mockImportNoteImage.mockResolvedValue(attachment);
+    const onSave = vi.fn();
+    const onCancel = vi.fn();
+    render(<AnnotationNoteEditor value='' onSave={onSave} onCancel={onCancel} />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'fresh thought' } });
+    fireEvent.click(screen.getByText('Add Image'));
+    await waitFor(() => expect(screen.getByLabelText('Remove image')).toBeTruthy());
+
+    // The native picker returns focus outside the textarea, so no blur
+    // fires; pressing outside the popup must still save, not cancel.
+    fireEvent.pointerDown(document.body);
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith('fresh thought\n![](attachment:img-1)', [attachment]);
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('does not auto-save on a press inside the editor, so Cancel still discards', () => {
+    const onSave = vi.fn();
+    const onCancel = vi.fn();
+    render(<AnnotationNoteEditor value='earlier' onSave={onSave} onCancel={onCancel} />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'edited' } });
+    fireEvent.pointerDown(screen.getByText('Cancel'));
+    fireEvent.click(screen.getByText('Cancel'));
+
+    expect(onSave).not.toHaveBeenCalled();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
 });

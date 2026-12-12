@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MdClose } from 'react-icons/md';
 
 import { useTranslation } from '@/hooks/useTranslation';
@@ -84,8 +84,7 @@ const AnnotationNoteEditor: React.FC<AnnotationNoteEditorProps> = ({
   // editor (Save / Cancel / Add Image / thumbnail remove) must not, so
   // Cancel still discards and Save never double-fires. An empty draft over
   // an empty baseline saves nothing.
-  const handleBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
-    if (event.relatedTarget && containerRef.current?.contains(event.relatedTarget)) return;
+  const autoSaveIfChanged = () => {
     const baseline = baselineRef.current;
     const changed =
       draftText !== baseline.text ||
@@ -94,6 +93,29 @@ const AnnotationNoteEditor: React.FC<AnnotationNoteEditorProps> = ({
     if (!draftText.trim() && draftAttachments.length === 0 && !baseline.text.trim()) return;
     save();
   };
+
+  const handleBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
+    if (event.relatedTarget && containerRef.current?.contains(event.relatedTarget)) return;
+    autoSaveIfChanged();
+  };
+
+  // Blur alone is not enough: after the native image picker returns, focus
+  // is no longer in the textarea, so clicking outside the popup fires no
+  // blur and the host's dismiss treated the draft as cancelled — note and
+  // placeholder highlight both vanished. Watch for the outside press
+  // itself; it lands before the dismiss click, and saving first makes
+  // that dismiss a no-op in the host. Presses inside the editor (Cancel
+  // included) are left alone, so Cancel still discards.
+  useEffect(() => {
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && containerRef.current?.contains(event.target)) return;
+      autoSaveIfChanged();
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+    // autoSaveIfChanged reads the current draft; rebind when it changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftText, draftAttachments]);
 
   const addImageFiles = async (files: (File | string)[]) => {
     if (!appService || files.length === 0) return;

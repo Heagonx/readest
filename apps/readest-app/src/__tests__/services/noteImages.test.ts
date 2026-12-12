@@ -261,6 +261,28 @@ describe('buildMarkdownExportWithImages', () => {
     expect(entries['attachments/aaaaaaaa-photo.png']).toEqual(pngBytes());
   });
 
+  it('percent-encodes spaces and parentheses in exported image references', async () => {
+    const store = makeStore();
+    const spaced = { ...attachment('img-1', 'aaaaaaaabbbb'), filename: 'blue sample (1).png' };
+    store.files.set(noteImageRelativePath(spaced), pngBytes().buffer as ArrayBuffer);
+
+    const result = await buildMarkdownExportWithImages(
+      store,
+      'note\n![](attachment:img-1)',
+      [spaced],
+      'Book.md',
+    );
+
+    // The reference is encoded so CommonMark keeps the image; the file in
+    // the zip keeps its real, unencoded name.
+    expect(result.markdown).toBe('note\n![](attachments/aaaaaaaa-blue%20sample%20%281%29.png)');
+    const entries = unzipSync(result.zip!);
+    expect(Object.keys(entries).sort()).toEqual([
+      'Book.md',
+      'attachments/aaaaaaaa-blue sample (1).png',
+    ]);
+  });
+
   it('returns no zip and untouched markdown when no image is referenced', async () => {
     const store = makeStore();
 

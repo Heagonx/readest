@@ -200,6 +200,19 @@ const noteImageExportFilename = (attachment: NoteImageAttachment): string =>
   `${attachment.contentId.slice(0, 8)}-${attachment.filename.replace(/[\\/]/g, '_')}`;
 
 /**
+ * Markdown link destination for an exported image. The file in the zip
+ * keeps its real name; only the reference is encoded — a bare space (or
+ * parenthesis) in `![](attachments/blue sample.png)` ends the destination
+ * early and CommonMark parsers drop the image. encodeURIComponent covers
+ * space/`#`/`?`/`%` and non-ASCII; parentheses survive it, so encode
+ * those too rather than rely on balanced-paren parsing.
+ */
+const noteImageExportRef = (attachment: NoteImageAttachment): string =>
+  `![](attachments/${encodeURIComponent(noteImageExportFilename(attachment))
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')})`;
+
+/**
  * Prepare a Markdown export that carries its note images (for Obsidian):
  * references become relative `attachments/<file>` links and the image
  * files are zipped alongside the markdown. Returns `zip: null` with the
@@ -243,7 +256,7 @@ export async function buildMarkdownExportWithImages(
   const replaced = markdown.replace(NOTE_IMAGE_REF_PATTERN, (_match, id: string) => {
     const attachment = byId.get(id);
     if (!attachment || !exportedIds.has(id)) return '[图片]';
-    return `![](attachments/${noteImageExportFilename(attachment)})`;
+    return noteImageExportRef(attachment);
   });
   if (files.size === 0) return { markdown: replaced, zip: null };
 
